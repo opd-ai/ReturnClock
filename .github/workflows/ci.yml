@@ -1,0 +1,90 @@
+name: iOS CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  simulator:
+    name: Build, test, and launch
+    runs-on: macos-26
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 26.0.1
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '26.0.1'
+
+      - name: Cache Swift packages
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Developer/Xcode/DerivedData/SourcePackages
+          key: ${{ runner.os }}-xcode-26.0.1-spm-${{ hashFiles('**/Package.resolved', '**/*.xcodeproj/project.pbxproj') }}
+          restore-keys: |
+            ${{ runner.os }}-xcode-26.0.1-spm-
+
+      - name: Resolve package dependencies
+        run: >-
+          xcodebuild -resolvePackageDependencies
+          -project Untitled9.xcodeproj
+          -scheme Untitled9
+          -clonedSourcePackagesDirPath "$HOME/Library/Developer/Xcode/DerivedData/SourcePackages"
+
+      - name: Select an available iPhone simulator
+        shell: bash
+        run: |
+          set -euo pipefail
+          SIMULATOR_UDID="$(xcrun simctl list devices available --json | python3 -c 'import json,sys; data=json.load(sys.stdin); devices=[device for runtime in data.get("devices", {}).values() for device in runtime if device.get("isAvailable") and device.get("name", "").startswith("iPhone")]; print(devices[0]["udid"] if devices else "")')"
+          if [[ -z "$SIMULATOR_UDID" ]]; then
+            echo "No available iPhone Simulator device was found on this runner." >&2
+            exit 1
+          fi
+          echo "SIMULATOR_UDID=$SIMULATOR_UDID" >> "$GITHUB_ENV"
+
+      - name: Run unit and UI tests
+        run: |
+          set -euo pipefail
+          xcrun simctl boot "$SIMULATOR_UDID" 2>/dev/null || true
+          xcrun simctl bootstatus "$SIMULATOR_UDID" -b
+          xcodebuild test \
+            -project Untitled9.xcodeproj \
+            -scheme Untitled9 \
+            -destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
+            -derivedDataPath "$RUNNER_TEMP/ReturnClockDerivedData" \
+            -clonedSourcePackagesDirPath "$HOME/Library/Developer/Xcode/DerivedData/SourcePackages" \
+            -resultBundlePath "$RUNNER_TEMP/ReturnClock.xcresult"
+
+      - name: Install and launch the built app
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_PATH="$RUNNER_TEMP/ReturnClockDerivedData/Build/Products/Debug-iphonesimulator/Untitled9.app"
+          if [[ ! -d "$APP_PATH" ]]; then
+            echo "Expected simulator app was not built at $APP_PATH" >&2
+            exit 1
+          fi
+          xcrun simctl boot "$SIMULATOR_UDID" 2>/dev/null || true
+          xcrun simctl bootstatus "$SIMULATOR_UDID" -b
+          BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_PATH/Info.plist")"
+          xcrun simctl install "$SIMULATOR_UDID" "$APP_PATH"
+          xcrun simctl launch --terminate-running-process "$SIMULATOR_UDID" "$BUNDLE_ID" 2>&1 | tee "$RUNNER_TEMP/returnclock-launch.log"
+          sleep 5
+          xcrun simctl io "$SIMULATOR_UDID" screenshot "$RUNNER_TEMP/returnclock-launch.png"
+
+      - name: Upload simulator evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: returnclock-simulator-evidence
+          path: |
+            ${{ runner.temp }}/returnclock-launch.log
+            ${{ runner.temp }}/returnclock-launch.png
+            ${{ runner.temp }}/ReturnClock.xcresult
+          if-no-files-found: ignore

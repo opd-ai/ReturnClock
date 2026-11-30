@@ -11,6 +11,9 @@ struct PurchaseFormView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(\.dismiss) private var dismiss
 
+    /// The store windows saved in Settings, which fill in the deadline for a store the user picks.
+    @Query private var windows: [ReturnWindow]
+
     private let existing: Purchase?
 
     @State private var name: String = ""
@@ -22,13 +25,44 @@ struct PurchaseFormView: View {
     @State private var note: String = ""
     @State private var reminderDaysBefore: Int = 3
 
+    /// The warranty kept beside the deadline, and whether this purchase tracks one at all.
+    @State private var tracksWarranty: Bool = false
+    @State private var warrantyEnd: Date = Date()
+
+    /// True once the user set a deadline themselves, so picking a store doesn't overwrite it.
+    @State private var deadlineWasEdited = false
+    /// The store window whose days were last applied, so retyping the same store doesn't reapply it.
+    @State private var appliedWindowKey: String?
+    @State private var isApplyingWindowDeadline = false
+
     @State private var pickedItem: PhotosPickerItem?
     @State private var pendingImage: UIImage?
     @State private var existingImage: UIImage?
     @State private var removeExistingPhoto = false
-    @State private var showFullScreenPhoto = false
 
-    private let reminderOptions = [1, 2, 3, 7, 14]
+    /// The two full-screen presentations this form has: the zoomable receipt and the scanner.
+    private enum FullScreen: String, Identifiable {
+        case receiptPhoto
+        case scanner
+
+        var id: String { rawValue }
+    }
+
+    @State private var fullScreen: FullScreen?
+
+    /// What the last scan managed to read, shown under the receipt so the user knows what came back.
+    @State private var scanNote: String?
+    @State private var scanFoundSomething = false
+
+    /// The lead times offered here, plus whatever this purchase already carries so an imported value stays selectable.
+    private var reminderOptions: [Int] {
+        var options = ReminderLeadTime.options
+        if !options.contains(reminderDaysBefore) {
+            options.append(reminderDaysBefore)
+            options.sort()
+        }
+        return options
+    }
 
     init(purchase: Purchase?) {
         self.existing = purchase
@@ -39,8 +73,12 @@ struct PurchaseFormView: View {
         _deadline = State(initialValue: purchase?.deadline ?? Date().addingTimeInterval(30 * 24 * 3600))
         _status = State(initialValue: purchase?.status ?? .decide)
         _note = State(initialValue: purchase?.note ?? "")
-        _reminderDaysBefore = State(initialValue: purchase?.reminderDaysBefore ?? 3)
+        _reminderDaysBefore = State(initialValue: purchase?.reminderDaysBefore ?? ReminderLeadTime.currentDefault)
+        _tracksWarranty = State(initialValue: purchase?.warrantyEnd != nil)
+        _warrantyEnd = State(initialValue: purchase?.warrantyEnd ?? Self.oneYearAfter(purchase?.purchaseDate ?? Date()))
         _existingImage = State(initialValue: purchase?.receiptFileName.flatMap { ReceiptPhotoStore.load($0) })
+        // An existing purchase keeps the deadline it was saved with until the user picks a new store.
+        _deadlineWasEdited = State(initialValue: purchase != nil)
     }
 
     private var displayImage: UIImage? {
@@ -52,6 +90,41 @@ struct PurchaseFormView: View {
         !name.trimmingCharacters(in: .whitespaces).isEmpty
             && !store.trimmingCharacters(in: .whitespaces).isEmpty
             && Double(priceText.replacingOccurrences(of: ",", with: ".")) != nil
+    }
+
+    /// The saved window for the store typed above, if that store has one.
+    private var matchingWindow: ReturnWindow? {
+        ReturnWindow.matching(store: store, in: windows)
+    }
+
+    /// The morning the reminder lands on, for the dates currently in the form.
+    private var reminderPreviewDate: Date? {
+        Calendar.current.date(byAdding: .day, value: -reminderDaysBefore, to: deadline)
+    }
+
+    private var reminderFooter: String {
+        switch status {
+        case .keep:
+            return "A purchase you're keeping doesn't get a reminder. Set the status to Decide to be reminded about it again."
+        case .returning:
+            return "A purchase that's already going back doesn't get a reminder. Change the status to Decide to be reminded."
+        case .decide, .warranty:
+            break
+        }
+        guard let day = reminderPreviewDate else {
+            return "You'll get a local notification on the morning of the day you chose. The deadline is what you enter—stores differ, so set it to your own policy."
+        }
+        let date = day.formatted(date: .abbreviated, time: .omitted)
+        return "You'll get a local notification at 9:00 on \(date). Change the deadline and this reminder is rescheduled."
+    }
+
+    /// What the footer says about the second alert a tracked warranty adds, or what turning it on will do.
+    private var warrantyFooter: String {
+        guard let preview = Calendar.current.date(byAdding: .day, value: -reminderDaysBefore, to: warrantyEnd) else {
+            return "A second reminder lands on the morning before the cover runs out."
+        }
+        let day = preview.formatted(date: .abbreviated, time: .omitted)
+        return "A second reminder lands at 9:00 on \(day), \(ReminderLeadTime.label(for: reminderDaysBefore)) the warranty ends. Change the date or the lead time and it is rescheduled."
     }
 
     var body: some View {
@@ -67,9 +140,24 @@ struct PurchaseFormView: View {
                         .keyboardType(.decimalPad)
                 }
 
-                Section("Dates") {
+                Section {
                     DatePicker("Purchased", selection: $purchaseDate, displayedComponents: .date)
                     DatePicker("Return deadline", selection: $deadline, displayedComponents: .date)
+                    Toggle("Track warranty", isOn: $tracksWarranty)
+                    if tracksWarranty {
+                        DatePicker("Warranty ends", selection: $warrantyEnd, displayedComponents: .date)
+                    }
+                } header: {
+                    Text("Dates")
+                } footer: {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if let window = matchingWindow {
+                            Text("\(window.store) allows \(window.daysText). You can still change the date.")
+                        }
+                        if tracksWarranty {
+                            Text(warrantyFooter)
+                        }
+                    }
                 }
 
                 Section("Status") {
@@ -84,13 +172,13 @@ struct PurchaseFormView: View {
                 Section {
                     Picker("Remind me", selection: $reminderDaysBefore) {
                         ForEach(reminderOptions, id: \.self) { days in
-                            Text(days == 1 ? "1 day before" : "\(days) days before").tag(days)
+                            Text(ReminderLeadTime.label(for: days)).tag(days)
                         }
                     }
                 } header: {
                     Text("Reminder")
                 } footer: {
-                    Text("You'll get a local notification on the morning of that day. The deadline is what you enter—stores differ, so set it to your own policy.")
+                    Text(reminderFooter)
                 }
 
                 Section("Note") {
@@ -121,20 +209,51 @@ struct PurchaseFormView: View {
                     pickedItem = nil
                 }
             }
-            .fullScreenCover(isPresented: $showFullScreenPhoto) {
-                if let image = displayImage {
-                    ReceiptPhotoViewer(image: image)
+            .onChange(of: store) { _, _ in
+                let key = matchingWindow?.normalizedName
+                // A different store is a fresh default: what the user typed before no longer applies.
+                if key != appliedWindowKey {
+                    appliedWindowKey = key
+                    deadlineWasEdited = false
+                    applyWindowDeadline()
+                }
+            }
+            .onChange(of: purchaseDate) { _, _ in
+                applyWindowDeadline()
+            }
+            .onChange(of: deadline) { _, _ in
+                if isApplyingWindowDeadline {
+                    isApplyingWindowDeadline = false
+                } else {
+                    deadlineWasEdited = true
+                }
+            }
+            .onChange(of: tracksWarranty) { _, isOn in
+                // Turning the warranty on starts it a year after the day the item was bought.
+                guard isOn else { return }
+                warrantyEnd = Self.oneYearAfter(purchaseDate)
+            }
+            .fullScreenCover(item: $fullScreen) { screen in
+                switch screen {
+                case .receiptPhoto:
+                    if let image = displayImage {
+                        ReceiptPhotoViewer(image: image)
+                    }
+                case .scanner:
+                    ReceiptScannerView(knownStores: windows.map(\.store)) { result in
+                        applyScan(result)
+                    }
                 }
             }
         }
     }
 
     private var receiptSection: some View {
-        Section("Receipt") {
+        Section {
             if let image = displayImage {
                 VStack(alignment: .leading, spacing: 10) {
                     Button {
-                        showFullScreenPhoto = true
+                        fullScreen = .receiptPhoto
                     } label: {
                         Image(uiImage: image)
                             .resizable()
@@ -154,7 +273,15 @@ struct PurchaseFormView: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel("View full receipt photo")
 
-                    HStack(spacing: 12) {
+                    HStack(spacing: 8) {
+                        Button {
+                            fullScreen = .scanner
+                        } label: {
+                            Label("Scan Again", systemImage: "doc.text.viewfinder")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
                         PhotosPicker(selection: $pickedItem, matching: .images) {
                             Label("Replace", systemImage: "arrow.triangle.2.circlepath")
                         }
@@ -177,11 +304,103 @@ struct PurchaseFormView: View {
                 }
                 .padding(.vertical, 4)
             } else {
-                PhotosPicker(selection: $pickedItem, matching: .images) {
-                    Label("Attach Receipt", systemImage: "camera.viewfinder")
+                HStack(spacing: 10) {
+                    Button {
+                        fullScreen = .scanner
+                    } label: {
+                        Label("Scan Receipt", systemImage: "doc.text.viewfinder")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+
+                    PhotosPicker(selection: $pickedItem, matching: .images) {
+                        Label("Attach Receipt", systemImage: "photo")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
+                .padding(.vertical, 4)
             }
+
+            if let scanNote {
+                scanBanner(scanNote)
+            }
+        } header: {
+            Text("Receipt")
+        } footer: {
+            Text("Scan the receipt with the camera and its store, total and date are read on this device and filled in above. Nothing is uploaded.")
         }
+    }
+
+    private func scanBanner(_ note: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: scanFoundSomething ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(
+                    scanFoundSomething
+                        ? Color(red: 0.25, green: 0.6, blue: 0.35)
+                        : Color(red: 0.85, green: 0.55, blue: 0.15)
+                )
+
+            Text(note)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.vertical, 2)
+    }
+
+    /// Fills in what the scan found and keeps everything the user typed themselves.
+    private func applyScan(_ result: ReceiptScanResult) {
+        let fields = result.fields
+
+        if let store = fields.store {
+            self.store = store
+        }
+        if let date = fields.purchaseDate {
+            purchaseDate = date
+        }
+        if let total = fields.total {
+            priceText = String(format: "%.2f", total)
+        }
+
+        pendingImage = result.image
+        removeExistingPhoto = false
+        pickedItem = nil
+
+        scanFoundSomething = !fields.isEmpty
+        scanNote = Self.scanSummary(for: fields)
+    }
+
+    private static func scanSummary(for fields: ReceiptScanFields) -> String {
+        var found: [String] = []
+        if fields.store != nil { found.append("store") }
+        if fields.total != nil { found.append("total") }
+        if fields.purchaseDate != nil { found.append("date") }
+
+        switch found.count {
+        case 0:
+            return "Nothing readable was found on that photo, so your entries are unchanged. You can scan again or type the details in by hand."
+        case 3:
+            return "Read the store, total and date from this receipt. Check them and fix anything that looks wrong."
+        default:
+            let list = ListFormatter.localizedString(byJoining: found)
+            return "Read the \(list) from this receipt. The other details weren't clear, so your own entries are kept."
+        }
+    }
+
+    /// Sets the deadline to the purchase date plus the store's saved window, unless the user already
+    /// chose a deadline of their own.
+    private func applyWindowDeadline() {
+        guard !deadlineWasEdited, let window = matchingWindow else { return }
+
+        let suggested = ReturnWindow.deadline(from: purchaseDate, days: window.days)
+        guard suggested != deadline else { return }
+
+        isApplyingWindowDeadline = true
+        deadline = suggested
     }
 
     private func save() {
@@ -198,6 +417,7 @@ struct PurchaseFormView: View {
             purchase.status = status
             purchase.note = note
             purchase.reminderDaysBefore = reminderDaysBefore
+            purchase.warrantyEnd = tracksWarranty ? warrantyEnd : nil
 
             if pendingImage != nil {
                 if let old = purchase.receiptFileName {
@@ -209,6 +429,8 @@ struct PurchaseFormView: View {
                 purchase.receiptFileName = nil
             }
             NotificationManager.scheduleReminder(for: purchase)
+            NotificationManager.syncRefundChase(for: purchase)
+            NotificationManager.syncWarrantyReminder(for: purchase)
         }
 
         if let existing {
@@ -224,11 +446,17 @@ struct PurchaseFormView: View {
                 note: note,
                 reminderDaysBefore: reminderDaysBefore
             )
-            apply(to: purchase)
             modelContext.insert(purchase)
+            apply(to: purchase)
         }
         try? modelContext.save()
+        ReturnClockWidget.reload()
         dismiss()
+    }
+
+    /// A year after the day the purchase was made, where a new warranty date starts.
+    private static func oneYearAfter(_ date: Date) -> Date {
+        Calendar.current.date(byAdding: .year, value: 1, to: date) ?? date
     }
 }
 
@@ -236,6 +464,8 @@ struct PurchaseFormView: View {
 
 struct ReceiptPhotoViewer: View {
     let image: UIImage
+
+    @Environment(\.dismiss) private var dismiss
 
     @State private var scale: CGFloat = 1
     @State private var lastScale: CGFloat = 1
@@ -316,10 +546,6 @@ struct ReceiptPhotoViewer: View {
     }
 
     private func dismissView() {
-        #if canImport(UIKit)
-        UIApplication.shared.connectedScenes
-            .compactMap { ($0 as? UIWindowScene)?.keyWindow?.rootViewController }
-            .first?.dismiss(animated: true)
-        #endif
+        dismiss()
     }
 }

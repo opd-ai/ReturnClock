@@ -1,8 +1,51 @@
-# Milq metadata (conversation history, project settings, etc.)
+# Milq project metadata (not app source)
+.milq/
 .milq_meta/
 
-# Build artifacts
+# Xcode user state
+**/xcuserdata/
+*.xcuserstate
+*.mode1v3
+*.mode2v3
+*.perspectivev3
+*.xccheckout
+*.moved-aside
+
+# Build products and caches
 *_build/
+build/
+**/build/
+.build/
+**/.build/
+DerivedData/
+**/DerivedData/
+*.xcactivitylog
+*.xcarchive
+*.ipa
+*.dSYM
+*.dSYM.zip
+*.xcresult
+*.swiftsourceinfo
+
+# Local API keys and signing material
+.env
+.env.*
+!.env.example
+secrets.json
+secrets.*.json
+*.secret
+*.keychain
+*.keychain-db
+**/ENCRYPTED_KEYS.plist
+*.p12
+*.mobileprovision
+*.provisionprofile
+*.cer
+*.p8
+*.p7b
+*.key
+*.pem
+*.certSigningRequest
 
 # macOS
 .DS_Store

@@ -6,11 +6,11 @@
 import UIKit
 
 enum ReceiptPhotoStore {
+    /// The App Group folder shared with the Home Screen widget, so photos the app saved before
+    /// the widget existed are moved out of the app's sandbox on first use.
     private static var receiptsDirectory: URL {
-        let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Receipts", isDirectory: true)
-        try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
-        return base
+        SharedContainer.prepare()
+        return SharedContainer.receiptsDirectory
     }
 
     static func url(for fileName: String) -> URL {
@@ -23,6 +23,20 @@ enum ReceiptPhotoStore {
         let maxDimension: CGFloat = 1800
         let resized = downscale(image, maxDimension: maxDimension)
         guard let data = resized.jpegData(compressionQuality: 0.85) else { return nil }
+
+        let fileName = "receipt-\(UUID().uuidString).jpg"
+        do {
+            try data.write(to: url(for: fileName), options: .atomic)
+            return fileName
+        } catch {
+            return nil
+        }
+    }
+
+    /// Writes already-encoded image data (restored from a backup), returning the generated file name.
+    @discardableResult
+    static func saveData(_ data: Data) -> String? {
+        guard UIImage(data: data) != nil else { return nil }
 
         let fileName = "receipt-\(UUID().uuidString).jpg"
         do {
